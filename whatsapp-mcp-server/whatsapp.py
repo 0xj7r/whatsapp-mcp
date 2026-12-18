@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime
 from dataclasses import dataclass
-from typing import Optional, List, Tuple
+from typing import Any, Dict, Optional, List, Tuple
 import os.path
 import requests
 import json
@@ -54,6 +54,18 @@ class MessageContext:
     message: Message
     before: List[Message]
     after: List[Message]
+
+@dataclass
+class Call:
+    call_id: str
+    caller_jid: str
+    caller_name: Optional[str]
+    chat_jid: str
+    is_group: bool
+    media_type: Optional[str]
+    status: str
+    started_at: datetime
+    ended_at: Optional[datetime] = None
 
 def get_sender_name(sender_jid: str) -> str:
     try:
@@ -773,3 +785,76 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+_ALLOWED_CALL_STATUSES = frozenset({
+    "in_progress",
+    "answered",
+    "rejected",
+    "missed",
+    "ended",
+})
+
+def list_calls(
+    limit: int = 20,
+    status: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List WhatsApp calls from the bridge SQLite `calls` table (read-only).
+
+    Args:
+        limit: Maximum number of calls to return (default 20, max 100).
+        status: Optional status filter: in_progress, answered, rejected, missed, ended.
+        db_path: Optional SQLite path override (tests). Defaults to messages.db.
+    """
+    if limit < 1:
+        limit = 1
+    if limit > 100:
+        limit = 100
+
+    if status is not None:
+        status = status.strip().lower()
+        if status not in _ALLOWED_CALL_STATUSES:
+            raise ValueError(
+                f"Invalid status {status!r}; expected one of {sorted(_ALLOWED_CALL_STATUSES)}"
+            )
+
+    path = db_path or MESSAGES_DB_PATH
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Messages database not found: {path}")
+
+    query = """
+        SELECT call_id, caller_jid, caller_name, chat_jid, is_group,
+               media_type, status, started_at, ended_at
+        FROM calls
+    """
+    params: List[Any] = []
+    if status is not None:
+        query += " WHERE status = ?"
+        params.append(status)
+    query += " ORDER BY started_at DESC LIMIT ?"
+    params.append(limit)
+
+    conn = sqlite3.connect(path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    results: List[Dict[str, Any]] = []
+    for row in rows:
+        started_at = row[7]
+        ended_at = row[8]
+        results.append({
+            "call_id": row[0],
+            "caller_jid": row[1],
+            "caller_name": row[2],
+            "chat_jid": row[3],
+            "is_group": bool(row[4]),
+            "media_type": row[5],
+            "status": row[6],
+            "started_at": started_at,
+            "ended_at": ended_at,
+        })
+    return results
