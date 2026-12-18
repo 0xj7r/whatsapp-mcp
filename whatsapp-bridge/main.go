@@ -49,27 +49,35 @@ type MessageStore struct {
 	db *sql.DB
 }
 
-// Initialize message store
+// Initialize message store at the default path.
 func NewMessageStore() (*MessageStore, error) {
-	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll("store", 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
+	return NewMessageStoreAt("store/messages.db")
+}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+// NewMessageStoreAt opens (or creates) the messages database at dbPath.
+func NewMessageStoreAt(dbPath string) (*MessageStore, error) {
+	dir := filepath.Dir(dbPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("failed to create database directory: %v", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite3", "file:"+dbPath+"?_foreign_keys=on")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
 
-	// Create tables if they don't exist
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS chats (
 			jid TEXT PRIMARY KEY,
 			name TEXT,
 			last_message_time TIMESTAMP
 		);
-		
+
 		CREATE TABLE IF NOT EXISTS messages (
 			id TEXT,
 			chat_jid TEXT,
@@ -87,6 +95,22 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS calls (
+			call_id TEXT PRIMARY KEY,
+			caller_jid TEXT,
+			caller_name TEXT,
+			chat_jid TEXT,
+			is_group BOOLEAN,
+			media_type TEXT,
+			status TEXT,
+			started_at TIMESTAMP,
+			ended_at TIMESTAMP
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_calls_chat_jid ON calls(chat_jid);
+		CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
+		CREATE INDEX IF NOT EXISTS idx_calls_started_at ON calls(started_at);
 	`)
 	if err != nil {
 		db.Close()
@@ -435,6 +459,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Failed to store chat: %v", err)
 	}
 
+	// Reactions arrive as Message events with ReactionMessage set.
+	if reaction := msg.Message.GetReactionMessage(); reaction != nil {
+		handleReactionMessage(messageStore, msg, reaction, logger)
+		return
+	}
+
 	// Extract text content
 	content := extractTextContent(msg.Message)
 
@@ -479,7 +509,65 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
 		}
+
+		DispatchWebhook(WebhookEvent{
+			Type:       "message.received",
+			OccurredAt: formatWebhookTime(msg.Info.Timestamp),
+			MessageID:  msg.Info.ID,
+			ChatJID:    chatJID,
+			SenderJID:  sender,
+			IsFromMe:   boolPtr(msg.Info.IsFromMe),
+			Content:    content,
+			MediaType:  mediaType,
+		})
 	}
+}
+
+func handleReactionMessage(messageStore *MessageStore, msg *events.Message, reaction *waProto.ReactionMessage, logger waLog.Logger) {
+	key := reaction.GetKey()
+	if key == nil || key.GetID() == "" {
+		logger.Warnf("Ignoring reaction without target message key")
+		return
+	}
+
+	emoji := reaction.GetText()
+	chatJID := msg.Info.Chat.String()
+	sender := msg.Info.Sender.User
+	mediaType := "reaction"
+
+	err := messageStore.StoreMessage(
+		msg.Info.ID,
+		chatJID,
+		sender,
+		emoji,
+		msg.Info.Timestamp,
+		msg.Info.IsFromMe,
+		mediaType,
+		"",
+		"",
+		nil,
+		nil,
+		nil,
+		0,
+	)
+	if err != nil {
+		logger.Warnf("Failed to store reaction: %v", err)
+		return
+	}
+
+	removed := emoji == ""
+	DispatchWebhook(WebhookEvent{
+		Type:               "reaction.received",
+		OccurredAt:         formatWebhookTime(msg.Info.Timestamp),
+		MessageID:          msg.Info.ID,
+		ChatJID:            chatJID,
+		SenderJID:          sender,
+		IsFromMe:           boolPtr(msg.Info.IsFromMe),
+		Emoji:              emoji,
+		ReactedToMessageID: key.GetID(),
+		Removed:            boolPtr(removed),
+		MediaType:          mediaType,
+	})
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -934,16 +1022,31 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Setup event handling for messages and history sync
+	// Setup event handling for messages, calls, and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
-			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.CallOffer:
+			// 1:1 calls — Media is not exposed cleanly on CallOffer.
+			handleCallOffer(messageStore, v.BasicCallMeta, "audio", false, logger)
+
+		case *events.CallOfferNotice:
+			mediaType, isGroup := describeCallOfferNotice(v)
+			handleCallOffer(messageStore, v.BasicCallMeta, mediaType, isGroup, logger)
+
+		case *events.CallAccept:
+			handleCallAccept(messageStore, v.BasicCallMeta, logger)
+
+		case *events.CallReject:
+			handleCallReject(messageStore, v.BasicCallMeta, logger)
+
+		case *events.CallTerminate:
+			handleCallTerminate(messageStore, v, logger)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
